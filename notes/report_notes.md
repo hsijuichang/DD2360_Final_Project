@@ -137,6 +137,56 @@ block 32（每個 block 只有一個 warp）對每個 thread 只做 1 個數字�
 
 ---
 
+## 實驗 3：matmul forward，FP16 cuBLAS 對照組（2026-12-31）
+
+程式：`dev/cuda/matmul_forward_fp16.cu`（從 llm.c 的 `dev/cuda/matmul_forward.cu` 改來），新增 kernel 5。`out = inp × Wᵀ + bias`。
+
+### 設定
+
+| 項目 | 內容 |
+|---|---|
+| 尺寸 | B=4、T=1024、C=768、OC=3072（MLP fc 層；B、T 和 `train_gpt2_fp32.cu` 預設相同） |
+| 運算量 | 2 × B·T·C·OC ≈ 19.3 GFLOP |
+| 編譯 | `nvcc -O3 --use_fast_math -Xcompiler -fopenmp -arch=sm_75 ... -lcublas -lcublasLt` |
+| 計時 | 先暖機 250 次並 `cudaDeviceSynchronize()`，再用 `benchmark_kernel` 跑 100 次取平均（每次前清 L2） |
+| 誤差基準 | CPU FP32 的 `matmul_forward_cpu`，用 `report_error` 比 |
+
+### 比較的版本
+
+| 版本 | 說明 |
+|---|---|
+| kernel4 FP32 | 原版手寫 kernel，CUDA cores。也是 `train_gpt2_fp32.cu` 裡 `matmul_forward` 用的那一個，所以是 baseline |
+| kernel5 FP16 cuBLAS | `cublasGemmEx`：inp、weight 用 `CUDA_R_16F`，out 用 `CUDA_R_32F`，`CUBLAS_COMPUTE_32F`（Tensor Core，FP32 累加）；bias 另外用原版的 `add_bias` 加 |
+
+kernel5 的 inp、weight 在第一次呼叫時用 GPU 上的 cast kernel（float → half）轉好，存在兩個 `static` 指標裡重複使用。所以**計時只含 GEMM 和 bias，不含轉換**。轉換成本要另外量。
+
+### 速度（暖機 250 次後）
+
+| 版本 | 時間 | TFLOP/s | 佔 T4 規格峰值 | 相對 FP32 |
+|---|---|---|---|---|
+| kernel4 FP32 | 5.30–5.32 ms | 3.64 | 約 45%（FP32 峰值約 8.1） | 1.00× |
+| kernel5 FP16 cuBLAS | 1.22–1.23 ms | 15.8 | 約 24%（FP16 Tensor Core 峰值約 65） | **約 4.3×** |
+
+範圍是四組 `sqrt_block_size`（4、8、16、32）的結果。kernel5 不使用 block size，四組應該一樣，可以當成重複性的參考。T4 峰值是規格值。
+
+### 誤差（和 CPU FP32 比）
+
+| 版本 | max_abs | max_rel | RMS |
+|---|---|---|---|
+| kernel4 FP32 | 4.005e-5 | 1.639 | 3.310e-6 |
+| kernel5 FP16 cuBLAS | 1.307e-2 | 923 | 2.412e-3 |
+
+### 觀察與解釋
+
+1. **暖機很重要**。沒有暖機時，第一組計時明顯偏慢（kernel4 4×4：6.11 vs 5.21 ms；kernel5：1.62 vs 1.22 ms）。前面 CPU 算參考答案時 GPU 閒著，時脈會降下來。暖機 50 次（kernel4 約 0.25 s）對 kernel4 夠，但對 kernel5（50 次只有約 60 ms）不夠，前兩組還是 1.60、1.32 ms；改成 250 次後四組都持平。→ 暖機應該依時間算，不是依次數。
+2. **kernel4 在 250 次暖機後比 50 次時慢約 2%**（5.31 vs 5.21 ms）。推測是較長的連續負載碰到 T4 的 70 W 功耗上限而降頻，也可能只是每次執行的差異。未驗證；報告前要多跑幾次取中位數。
+3. **FP16 cuBLAS 只到 Tensor Core 規格峰值的約 24%**。65 TFLOP/s 是理論值，T4 受功耗和時脈限制，很難跑到。所以 15.8 TFLOP/s 是這張卡在這個尺寸下實際能拿到的上限，WMMA 預期落在 3.6 到 15.8 之間。（「實際上限」是推測，其他尺寸還沒量。）
+4. **FP16 的 RMS 誤差大約是 FP32 的 730 倍**（2.4e-3 vs 3.3e-6），主要來自 inp、weight 存成 half 時的捨入；累加是 FP32。輸出的大小約為 9（768 個 [-1,1] 亂數乘積的和，標準差約 √(768/9) ≈ 9.2，這是估計，未實際量），所以 RMS 相對於輸出約 2.6e-4，和 FP16 的捨入精度同一個量級。
+5. **max_rel（1.6、923）不能用**：有些輸出很接近 0，分母太小就會爆掉，和 GELU、residual 的情況一樣。報告用 max_abs、RMS，或改用「RMS 誤差 ÷ 輸出的 RMS」。
+6. **已確認**：原版 `train_gpt2_fp32.cu` 的 forward `matmul_forward` 用手寫的 kernel4，backward 才用 `cublasSgemm`；T4 是 sm_75，TF32 會被關掉（`enable_tf32: 0`）。
+
+---
+
 ## 待辦 / 待驗證
 
 - [x] 用重構後的程式重跑 k1~k4 全部 block size，並補上 k2（12/29 完成）
@@ -144,3 +194,8 @@ block 32（每個 block 只有一個 warp）對每個 thread 只做 1 個數字�
 - [x] residual forward：FP32 / FP16 / half2，試 `__hadd2`（12/29 完成）
 - [ ] 用 ncu 確認實際 DRAM bytes 和頻寬，驗證觀察 3、7 的推測
 - [ ] 端到端：FP16 誤差經過 12 層 residual 累積後，對 loss 的影響（單一 kernel 的測試看不到）
+- [x] FP16 cuBLAS 對照組（matmul kernel 5），加暖機和 report_error（12/31 完成）
+- [ ] 量 float → half 轉換成本（cast kernel），和 GEMM 時間分開列
+- [ ] matmul 的誤差加上「RMS 誤差 ÷ 輸出 RMS」，取代 max_rel
+- [ ] matmul 計時多跑幾次取中位數；確認 kernel4 約 2% 的變慢是不是降頻
+- [ ] 其他 GEMM 尺寸（QKV 2304、attn proj 768、MLP proj C=3072→768）
