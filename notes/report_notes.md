@@ -1,10 +1,10 @@
-# Report notes：FP16 記憶體線（Rex）
+# Report notes｜FP16 記憶體與 Tensor Core
 
 寫期末報告用的原始紀錄。只寫實際跑出來的數字；推測和待驗證的地方會標明。
 
 ---
 
-## 實驗環境
+## 實驗環境（實驗 1–3，Rex）
 
 | 項目 | 內容 |
 |---|---|
@@ -187,6 +187,84 @@ kernel5 的 inp、weight 在第一次呼叫時用 GPU 上的 cast kernel（float
 
 ---
 
+## 實驗 4｜GPT-2 forward 的 FP32 → FP16 轉換成本（RS，2027-01-02）
+
+實驗 3 在計時前已經把輸入和權重轉成 FP16。這次單獨量轉換，看看每次呼叫 `matmul_forward` 都重新轉換 X 和 W，一次 forward 要花多少時間。
+
+在 T4 上，B=4、T=256 時，**98 次轉換合計花了 4.6203 ms（half2）和 4.6271 ms（scalar）**。兩版的輸出都符合 CPU FP16 參考值。這次只執行 cast，尚未接進訓練程式。
+
+### 設定
+
+| 項目 | 內容 |
+|---|---|
+| 環境 | Google Colab，Tesla T4（sm_75），Driver 580.82.07，nvcc 13.0.88 |
+| 編譯 | 在 `dev/cuda` 下執行 `nvcc -std=c++17 -O3 -lineinfo -arch=sm_75 cuda_fp16.cu -o cast_fp16` |
+| 尺寸 | GPT-2 124M，B=4、T=256、M=B×T=1024、C=768，補齊後詞彙表大小為 50304 |
+| 工作量 | 12 個 Transformer block 各有 4 次線性投影，加上 1 次 LM head。每次轉換 X 和 W，共 49 × 2 = 98 次 cast |
+| 記憶體 | 各次投影讀取不同的 FP32 區域，依序重用同一組 79.6875 MiB 的 FP16 暫存空間。每次都重新寫入 X 和 W |
+| 計時 | 每輪交替執行兩版共 32 次完整序列暖機。每個設定另暖機 5 次，用 CUDA event 量 51 次取中位數，再取 3 輪的中位數。未清 L2 |
+| 計時範圍 | 只含 GPU 上的轉換，排除記憶體配置、資料上傳、GEMM、bias、backward 和 optimizer |
+
+[轉換 kernel 與暫存空間管理](../dev/cuda/cast_fp16.cuh) · [測試與計時程式](../dev/cuda/cuda_fp16.cu) · [Colab Notebook 與執行輸出](../DD2360_Cast_FP16.ipynb) · [三輪計時 CSV](cast_fp16_b4_t256.csv)
+
+### 比較的版本
+
+| 版本 | 每個 thread 的工作 |
+|---|---|
+| scalar | 用 `__float2half_rn` 轉換 1 個元素 |
+| half2 | 讀入 `float2`，用 `__float22half2_rn` 轉成 `half2`。奇數長度的最後 1 個元素單獨處理，位址未對齊時整次改走 scalar |
+
+### 速度（完整 98 次 cast，256 threads/block）
+
+| 版本 | 第 1 輪（ms） | 第 2 輪（ms） | 第 3 輪（ms） | 中位數（ms） | 有效頻寬（GB/s） |
+|---|---:|---:|---:|---:|---:|
+| scalar | 4.627104 | 4.628480 | 4.624928 | 4.627104 | 246.91 |
+| half2 | 4.620288 | 4.622336 | 4.618848 | 4.620288 | 247.28 |
+
+每個元素讀取 4 bytes、寫入 2 bytes。完整序列轉換 190,414,848 個元素，邏輯讀寫量共 1,142,489,088 bytes。表中有效頻寬用這個數字除以時間。實際 DRAM 流量還要用 ncu 確認。
+
+### 各投影單次轉換 X 和 W 的合計時間（µs，256 threads/block）
+
+| 投影 | K → N | 每次 forward 呼叫數 | scalar | half2 |
+|---|---:|---:|---:|---:|
+| QKV | 768 → 2304 | 12 | 65.856 | 65.664 |
+| Attention projection | 768 → 768 | 12 | 38.432 | 38.432 |
+| MLP expansion | 768 → 3072 | 12 | 79.712 | 79.680 |
+| MLP projection | 3072 → 768 | 12 | 135.136 | 134.368 |
+| LM head | 768 → 50304 | 1 | 920.160 | 919.552 |
+
+每列把 X、W 的兩次 cast 放在一起計時，反覆讀取相同位址，可能受快取影響。完整序列的時間採用上一表的直接量測值。
+
+### 各 block size 的時間（µs，只轉換 MLP expansion 的 3072 × 768 權重）
+
+| threads/block | 32 | 64 | 128 | 256 | 512 | 1024 |
+|---|---:|---:|---:|---:|---:|---:|
+| scalar | 113.312 | 59.744 | 59.392 | 59.392 | 59.392 | 60.160 |
+| half2 | 63.520 | 59.392 | 59.360 | 59.296 | 59.360 | 59.392 |
+
+### 正確性與誤差
+
+用 CPU 的 FP16 轉換結果逐一比對位元，NaN 只比對類別。兩版都通過捨入邊界、特殊值、奇數長度、未對齊位址、緩衝區邊界和 FP32 原值保留測試。固定指標只更新 X 或只更新 W，再連跑兩輪各 49 組投影，兩版每輪都得到 **0 個不一致**。
+
+下表把 FP16 結果轉回 FP32，和原始的 1,048,577 個 [-1, 1] 隨機數比較，量出儲存為 FP16 的捨入誤差。
+
+| 版本 | max_abs | max_rel | RMS | RMS 誤差 ÷ 輸入 RMS | NaN / Inf |
+|---|---:|---:|---:|---:|---:|
+| scalar | 2.44141e-4 | 4.88042e-4 | 1.06491e-4 | 1.84508e-4 | 0 / 0 |
+| half2 | 2.44141e-4 | 4.88042e-4 | 1.06491e-4 | 1.84508e-4 | 0 / 0 |
+
+### 觀察與解釋
+
+1. **兩版在完整序列上幾乎一樣快**。half2 少了 6.816 µs（0.15%）。只量了三輪，而且完整序列每輪都先測 scalar，還不能確定這個差距能穩定重現。
+2. **後續整合先用 256 threads/block**。在 MLP 權重測試中，half2 在 256 最快，scalar 在 128、256、512 並列最快。兩版讀寫的資料量相同，是否受記憶體頻寬限制還需要 ncu 驗證。
+3. **與實驗 3 比較時要統一尺寸和計時範圍**。實驗 3 用 T=1024，這次用 T=256。下一步用相同的 M=1024、N=3072、K=768 和相同的 X、W、bias，比較 FP32、FP16 cuBLAS 和 WMMA。分開量 GEMM + bias，以及含即時轉換的完整路徑，才能判斷轉換後還能省多少時間。
+
+### 可以用在報告的句子（草稿）
+
+On a Tesla T4 at B=4 and T=256, converting both inputs and weights for 49 GPT-2 linear projections took 4.62 ms with half2 and 4.63 ms with scalar conversion. Both matched the host FP16 reference. These timings cover conversion alone and exclude matrix multiplication and bias addition.
+
+---
+
 ## 待辦 / 待驗證
 
 - [x] 用重構後的程式重跑 k1~k4 全部 block size，並補上 k2（12/29 完成）
@@ -195,7 +273,8 @@ kernel5 的 inp、weight 在第一次呼叫時用 GPU 上的 cast kernel（float
 - [ ] 用 ncu 確認實際 DRAM bytes 和頻寬，驗證觀察 3、7 的推測
 - [ ] 端到端：FP16 誤差經過 12 層 residual 累積後，對 loss 的影響（單一 kernel 的測試看不到）
 - [x] FP16 cuBLAS 對照組（matmul kernel 5），加暖機和 report_error（12/31 完成）
-- [ ] 量 float → half 轉換成本（cast kernel），和 GEMM 時間分開列
+- [x] 單獨量 float → half 轉換成本（實驗 4，B=4、T=256，01/02 完成）
+- [ ] 用相同尺寸比較 GEMM + bias 和 cast + GEMM + bias，並用 ncu 確認 cast 的 DRAM 讀寫量
 - [ ] matmul 的誤差加上「RMS 誤差 ÷ 輸出 RMS」，取代 max_rel
 - [ ] matmul 計時多跑幾次取中位數；確認 kernel4 約 2% 的變慢是不是降頻
 - [ ] 其他 GEMM 尺寸（QKV 2304、attn proj 768、MLP proj C=3072→768）
